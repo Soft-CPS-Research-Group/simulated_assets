@@ -18,7 +18,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"power_kw\": 2.0\n}"
+          "raw": "{\n  \"power_kw\": 10.0\n}"
         },
         "url": {
           "raw": "{{baseUrl}}/assets/{{assetId}}/actions",
@@ -52,6 +52,9 @@
               "  pm.expect(body).to.have.property('soc_pct');",
               "  pm.expect(body).to.have.property('stored_energy_kwh');",
               "  pm.expect(body).to.have.property('timestamp');",
+              "});",
+              "pm.test('Positive charging power is applied', function () {",
+              "  pm.expect(body.applied_power_kw).to.be.above(0);",
               "});"
             ]
           }
@@ -70,7 +73,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"power_kw\": -1.5\n}"
+          "raw": "{\n  \"power_kw\": -10.0\n}"
         },
         "url": {
           "raw": "{{baseUrl}}/assets/{{assetId}}/actions",
@@ -93,6 +96,9 @@
             "exec": [
               "pm.test('Status is 200', function () {",
               "  pm.response.to.have.status(200);",
+              "});",
+              "pm.test('Negative discharging power is applied', function () {",
+              "  pm.expect(pm.response.json().applied_power_kw).to.be.below(0);",
               "});"
             ]
           }
