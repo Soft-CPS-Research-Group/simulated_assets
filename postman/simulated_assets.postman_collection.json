@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "simulated_assets API",
-    "description": "Collection to test the simulated_assets API (home_battery and grid_meter).",
+    "description": "Loopback checks for a standalone simulator. The battery examples change simulated state.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "_postman_id": "6fd9ddf1-3a03-4ab9-b098-78a5c2725d2f"
   },
@@ -554,6 +554,158 @@
             "exec": [
               "pm.test('Status is 400', function () {",
               "  pm.response.to.have.status(400);",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Legacy meter, flat response",
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{baseUrl}}/assets/{{gridAssetId}}/observations?window_seconds=60&flat=true",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "assets",
+            "{{gridAssetId}}",
+            "observations"
+          ],
+          "query": [
+            {
+              "key": "window_seconds",
+              "value": "60"
+            },
+            {
+              "key": "flat",
+              "value": "true"
+            }
+          ]
+        },
+        "description": "Adapter-compatible legacy profile."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Response matches the simulator contract\", function () {",
+              "  pm.response.to.have.status(200);",
+              "  const r = pm.response.json();",
+              "  pm.expect(r.energy_in_total).to.be.a(\"number\");",
+              "  pm.expect(r.energy_out_total).to.eql(0);",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Simulated site balance, hq",
+      "request": {
+        "method": "POST",
+        "url": {
+          "raw": "{{baseUrl}}/sites/hq/balance",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "sites",
+            "hq",
+            "balance"
+          ]
+        },
+        "description": "Scenario inputs only. For the factory, wait for a complete minute after startup or battery reset.",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"minutes\": [\n    {\n      \"end\": \"{{minuteEnd}}\",\n      \"chargers_kw\": [\n        4,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0,\n        0\n      ],\n      \"solar_kw\": 10\n    }\n  ]\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.variables.set(\"minuteEnd\", new Date(Math.floor(Date.now()/60000)*60000).toISOString());"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Response matches the simulator contract\", function () {",
+              "  pm.response.to.have.status(200);",
+              "  const r = pm.response.json();",
+              "  pm.expect(r.simulated).to.eql(true);",
+              "  pm.expect(r.window_seconds).to.eql(60);",
+              "  pm.expect(r.power_in_total-r.power_out_total).to.be.closeTo(r.base_load_kw+r.flexible_net_kw, 1e-8);",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Simulated site balance, sao-mamede",
+      "request": {
+        "method": "POST",
+        "url": {
+          "raw": "{{baseUrl}}/sites/sao-mamede/balance",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "sites",
+            "sao-mamede",
+            "balance"
+          ]
+        },
+        "description": "Scenario inputs only. For the factory, wait for a complete minute after startup or battery reset.",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"minutes\": [\n    {\n      \"end\": \"{{minuteEnd}}\",\n      \"chargers_kw\": [\n        4,\n        0,\n        0\n      ],\n      \"solar_kw\": 10,\n      \"base_load_kw\": 8\n    }\n  ]\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.variables.set(\"minuteEnd\", new Date(Math.floor(Date.now()/60000)*60000).toISOString());"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Response matches the simulator contract\", function () {",
+              "  pm.response.to.have.status(200);",
+              "  const r = pm.response.json();",
+              "  pm.expect(r.simulated).to.eql(true);",
+              "  pm.expect(r.window_seconds).to.eql(60);",
+              "  pm.expect(r.power_in_total-r.power_out_total).to.be.closeTo(r.base_load_kw+r.flexible_net_kw, 1e-8);",
               "});"
             ]
           }

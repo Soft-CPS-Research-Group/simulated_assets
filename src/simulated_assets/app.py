@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from simulated_assets import __version__
 from simulated_assets.domain import ApplyPowerAction, GridMeterObservationResult, ResetSocAction
 from simulated_assets.errors import (
     AssetNotFoundError,
@@ -16,12 +19,13 @@ from simulated_assets.errors import (
     UnsupportedOperationError,
 )
 from simulated_assets.registry import AssetRegistry
+from simulated_assets.simulators.site import Balance, BalanceRequest
 
 Clock = Callable[[], datetime]
 
 
 class ApplyActionRequest(BaseModel):
-    power_kw: float
+    power_kw: float = Field(strict=True, allow_inf_nan=False)
 
 
 class ApplyActionResponse(BaseModel):
@@ -63,7 +67,7 @@ class GridMeterObservationResponse(BaseModel):
 
 
 class ResetSocRequest(BaseModel):
-    soc_pct: float = Field(ge=0, le=100)
+    soc_pct: float = Field(ge=0, le=100, strict=True, allow_inf_nan=False)
 
 
 class ResetSocResponse(BaseModel):
@@ -88,7 +92,29 @@ def create_app(
         config_path = Path(os.getenv("SIMULATED_ASSETS_CONFIG", "config/assets.json"))
         registry = AssetRegistry.from_config_file(config_path=config_path, start_time=clock_fn())
 
-    app = FastAPI(title="Simulated Assets API", version="0.1.0")
+    app = FastAPI(title="Simulated Assets API", version=__version__)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # Never echo telemetry or non-JSON numbers (NaN, Infinity) in error details.
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+                    for error in exc.errors()[:10]
+                ]
+            },
+        )
+
+    @app.post("/sites/{site_id}/balance")
+    async def balance(site_id: str, request: BalanceRequest) -> Balance:
+        try:
+            return registry.balance(site_id, request, clock_fn())
+        except AssetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Unknown site") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/assets/{asset_id}/actions", response_model=ApplyActionResponse)
     async def apply_action(asset_id: str, request: ApplyActionRequest) -> ApplyActionResponse:
@@ -100,7 +126,7 @@ def create_app(
             )
         except AssetNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except UnsupportedOperationError as exc:
+        except (UnsupportedOperationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return ApplyActionResponse(
@@ -115,12 +141,13 @@ def create_app(
 
     @app.get(
         "/assets/{asset_id}/observations",
-        response_model=ObservationResponse | GridMeterObservationResponse,
+        response_model=ObservationResponse | GridMeterObservationResponse | GridMeterSampleResponse,
     )
     async def get_observation(
         asset_id: str,
         window_seconds: int | None = Query(default=None),
-    ) -> ObservationResponse | GridMeterObservationResponse:
+        flat: bool = False,
+    ) -> ObservationResponse | GridMeterObservationResponse | GridMeterSampleResponse:
         try:
             result = registry.get_observation(
                 asset_id=asset_id,
@@ -129,22 +156,12 @@ def create_app(
             )
         except AssetNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except InvalidWindowError as exc:
+        except (InvalidWindowError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if isinstance(result, GridMeterObservationResult):
-            return GridMeterObservationResponse(
-                GR01=GridMeterSampleResponse(
-                    energy_in_total=result.energy_in_total,
-                    energy_in_l1=result.energy_in_l1,
-                    energy_in_l2=result.energy_in_l2,
-                    energy_in_l3=result.energy_in_l3,
-                    energy_out_total=result.energy_out_total,
-                    energy_out_l1=result.energy_out_l1,
-                    energy_out_l2=result.energy_out_l2,
-                    energy_out_l3=result.energy_out_l3,
-                )
-            )
+            sample = GridMeterSampleResponse.model_validate(result, from_attributes=True)
+            return sample if flat else GridMeterObservationResponse(GR01=sample)
 
         return ObservationResponse(
             instantaneous_power_kw=result.instantaneous_power_kw,
@@ -171,7 +188,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except InvalidSocError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except UnsupportedOperationError as exc:
+        except (UnsupportedOperationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return ResetSocResponse(

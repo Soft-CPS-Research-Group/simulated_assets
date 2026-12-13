@@ -20,7 +20,7 @@ class ManualClock:
         self.current = self.current + timedelta(seconds=seconds)
 
 
-def make_config(asset_id: str, **overrides: float | int | str) -> BatteryConfig:
+def make_config(asset_id: str, **overrides: float | str) -> BatteryConfig:
     data: dict[str, float | int | str] = {
         "asset_id": asset_id,
         "asset_type": "home_battery",
@@ -54,7 +54,7 @@ def build_client() -> tuple[TestClient, ManualClock]:
     return TestClient(app), clock
 
 
-def make_grid_config(asset_id: str, **overrides: float | int | str) -> GridMeterConfig:
+def make_grid_config(asset_id: str, **overrides: float | str) -> GridMeterConfig:
     data: dict[str, float | int | str] = {
         "asset_id": asset_id,
         "asset_type": "grid_meter",
@@ -135,8 +135,12 @@ def test_assets_are_isolated_by_asset_id() -> None:
 
     clock.advance(3600)
 
-    first_observation = client.get("/assets/battery-a/observations", params={"window_seconds": 3600})
-    second_observation = client.get("/assets/battery-b/observations", params={"window_seconds": 3600})
+    first_observation = client.get(
+        "/assets/battery-a/observations", params={"window_seconds": 3600}
+    )
+    second_observation = client.get(
+        "/assets/battery-b/observations", params={"window_seconds": 3600}
+    )
 
     assert first_observation.status_code == 200
     assert second_observation.status_code == 200

@@ -32,7 +32,9 @@ class GridMeterSimulator(AssetSimulator):
         self._holidays_by_year: dict[int, set[date]] = {}
 
     def apply_action(self, now: datetime, action: ApplyPowerAction) -> ActionResult:
-        raise UnsupportedOperationError(asset_type=self._config.asset_type, operation="apply_action")
+        raise UnsupportedOperationError(
+            asset_type=self._config.asset_type, operation="apply_action"
+        )
 
     def get_observation(
         self,
