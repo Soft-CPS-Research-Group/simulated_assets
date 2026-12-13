@@ -12,6 +12,8 @@ COPY config ./config
 
 RUN pip install --no-cache-dir .
 
+USER 65534:65534
+
 EXPOSE 8000
 
-CMD ["sh", "-c", "uvicorn simulated_assets.main:app --host 0.0.0.0 --port 8000 --timeout-keep-alive ${UVICORN_TIMEOUT_KEEP_ALIVE}"]
+CMD ["sh", "-c", "exec uvicorn simulated_assets.main:app --workers 1 --host 0.0.0.0 --port 8000 --timeout-keep-alive ${UVICORN_TIMEOUT_KEEP_ALIVE}"]

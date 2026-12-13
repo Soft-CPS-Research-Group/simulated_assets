@@ -21,5 +21,29 @@
       "default_observation_window_seconds": 5,
       "max_observation_window_seconds": 86400
     }
+  ],
+  "sites": [
+    {
+      "site_id": "hq",
+      "connector_count": 19,
+      "profile": {
+        "monthly_base_kwh": 13000,
+        "workday": [
+          0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.07, 0.10,
+          0.35, 0.85, 1.00, 1.00, 0.95, 0.80, 0.89, 0.94,
+          0.91, 0.80, 0.48, 0.20, 0.12, 0.09, 0.07, 0.06
+        ],
+        "closed": [
+          0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06,
+          0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06,
+          0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06
+        ]
+      }
+    },
+    {
+      "site_id": "sao-mamede",
+      "connector_count": 3,
+      "battery_id": "sao-mamede-battery"
+    }
   ]
 }

@@ -10,7 +10,7 @@ from simulated_assets.errors import InvalidWindowError, UnsupportedOperationErro
 from simulated_assets.simulators import GridMeterSimulator
 
 
-def make_config(asset_id: str = "grid-1", **overrides: float | int | str) -> GridMeterConfig:
+def make_config(asset_id: str = "grid-1", **overrides: float | str) -> GridMeterConfig:
     data: dict[str, float | int | str] = {
         "asset_id": asset_id,
         "asset_type": "grid_meter",
@@ -72,7 +72,9 @@ def test_month_window_is_calibrated_to_13000_kwh() -> None:
     simulator = GridMeterSimulator(make_config(), start_time=start)
 
     january_seconds = 31 * 24 * 3600
-    observation = simulator.get_observation(ts(start, january_seconds), window_seconds=january_seconds)
+    observation = simulator.get_observation(
+        ts(start, january_seconds), window_seconds=january_seconds
+    )
 
     assert observation.energy_in_total == pytest.approx(13000.0, rel=1e-6)
 

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
-from simulated_assets.config import BatteryConfig
+from simulated_assets.config import BatteryConfig, load_battery_configs
 from simulated_assets.domain import ApplyPowerAction, ResetSocAction
 from simulated_assets.errors import InvalidSocError, InvalidWindowError
 from simulated_assets.simulators import BatterySimulator
+from simulated_assets.simulators.battery import PowerSegment
 
 
-def make_config(asset_id: str = "battery-1", **overrides: float | int | str) -> BatteryConfig:
+def make_config(asset_id: str = "battery-1", **overrides: float | str) -> BatteryConfig:
     data: dict[str, float | int | str] = {
         "asset_id": asset_id,
         "asset_type": "home_battery",
@@ -211,3 +213,147 @@ def test_reset_soc_rejects_outside_allowed_range() -> None:
 
     with pytest.raises(InvalidSocError):
         simulator.reset_soc(start, ResetSocAction(soc_pct=95.0))
+
+
+@pytest.mark.parametrize("power, target", [(5.0, 100.0), (-5.0, 0.0)])
+def test_exact_limit_ends_power_at_instant_of_saturation(power: float, target: float) -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(), start)
+    sim.apply_action(start, ApplyPowerAction(power))
+    end = ts(start, 3600)
+    full = sim.get_observation(end, 3600)
+
+    assert full.soc_pct == target
+    assert full.instantaneous_power_kw == 0
+    assert full.mode == "idle"
+    assert full.net_energy_kwh_window == power
+    assert sim.get_observation(ts(end, 60), 60).net_energy_kwh_window == 0
+    assert sim.power_segments(start, ts(end, 60), ts(end, 60)) == [PowerSegment(start, end, power)]
+
+
+def test_sao_mamede_ac_round_trip_includes_both_conversion_losses() -> None:
+    path = Path(__file__).resolve().parents[1] / "config" / "assets.json"
+    cfg = next(c for c in load_battery_configs(path) if c.asset_id == "sao-mamede-battery")
+    start = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    sim = BatterySimulator(cfg, start)
+    sim.reset_soc(start, ResetSocAction(10.0))
+    assert sim.apply_action(start, ApplyPowerAction(4.99)).applied_power_kw == 0.0
+    assert sim.apply_action(start, ApplyPowerAction(75.0)).applied_power_kw == 50.0
+    # Usable capacity is 106.25 kWh. At 48 kW stored power this takes 7968.75 s.
+    charged_at = start + timedelta(seconds=7968.75)
+    full = sim.get_observation(charged_at, 9000)
+    assert full.stored_energy_kwh == 118.75
+    assert full.soc_pct == 95.0
+    assert full.mode == "idle"
+
+    result = sim.apply_action(charged_at, ApplyPowerAction(-75.0))
+    assert result.applied_power_kw == -50.0
+    assert result.saturation_reasons == ["clamped_to_max_discharge_power"]
+    end = ts(start, 16000)
+    empty = sim.get_observation(end, 16000)
+    assert empty.mode == "idle"
+    assert empty.stored_energy_kwh == 12.5
+    assert empty.energy_charged_kwh_window == pytest.approx(106.25 / 0.96)
+    assert empty.energy_discharged_kwh_window == pytest.approx(102.0)
+    ratio = empty.energy_discharged_kwh_window / empty.energy_charged_kwh_window
+    assert ratio == pytest.approx(0.96**2)
+    assert sim.power_segments(start, end, end) == [
+        PowerSegment(start, charged_at, 50.0),
+        PowerSegment(charged_at, ts(charged_at, 7344), -50.0),
+    ]
+
+
+def test_partial_second_uptime_matches_energy_window_but_soc_includes_all_elapsed_time() -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(), start)
+    sim.apply_action(start, ApplyPowerAction(3.6))
+    first = sim.get_observation(start + timedelta(milliseconds=750), 60)
+    assert first.window_seconds_effective == 0
+    assert first.net_energy_kwh_window == 0
+    assert first.stored_energy_kwh == pytest.approx(5.00075)
+    second = sim.get_observation(start + timedelta(seconds=15.5), 60)
+    assert second.window_seconds_effective == 15
+    assert second.net_energy_kwh_window == pytest.approx(0.015)
+    assert second.stored_energy_kwh == pytest.approx(5.0155)
+
+
+def test_segments_clip_both_ends_normalize_utc_and_exclude_idle_intervals() -> None:
+    start = datetime(2026, 7, 1, 10, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(), start)
+    sim.apply_action(start, ApplyPowerAction(4.0))
+    sim.apply_action(ts(start, 20), ApplyPowerAction(0.0))
+    sim.apply_action(ts(start, 25), ApplyPowerAction(-3.0))
+    now = ts(start, 60)
+    local_start = ts(start, 10).astimezone(timezone(timedelta(hours=1)))
+    segments = sim.power_segments(local_start, ts(start, 40), now)
+    assert segments == [
+        PowerSegment(ts(start, 10), ts(start, 20), 4.0),
+        PowerSegment(ts(start, 25), ts(start, 40), -3.0),
+    ]
+    assert segments[0].start.tzinfo == timezone.utc
+    assert sim.power_segments(ts(start, 20), ts(start, 25), now) == []
+    segments[0].power_kw = 0.0
+    assert sim.power_segments(start, ts(start, 20), now) == [
+        PowerSegment(start, ts(start, 20), 4.0)
+    ]
+
+
+def test_unavailable_history_is_distinct_from_an_idle_battery() -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(max_observation_window_seconds=300), start)
+    sim.apply_action(start, ApplyPowerAction(2.0))
+    now = ts(start, 600)
+    for lower, upper in [(299, 300), (600, 601), (400, 400), (500, 300)]:
+        with pytest.raises(ValueError):
+            sim.power_segments(ts(start, lower), ts(start, upper), now)
+    assert sim.power_segments(ts(start, 300), now, now) == [PowerSegment(ts(start, 300), now, 2.0)]
+    sim.reset_soc(now, ResetSocAction(50))
+    with pytest.raises(ValueError):
+        sim.power_segments(ts(now, -1), now, now)
+    assert sim.power_segments(now, ts(now, 60), ts(now, 60)) == []
+
+
+def test_reading_does_not_change_physics_or_split_a_continuous_setpoint() -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    cfg = make_config(initial_soc_pct=90.0, efficiency=0.93)
+    sparse, frequent = BatterySimulator(cfg, start), BatterySimulator(cfg, start)
+    for sim in (sparse, frequent):
+        sim.apply_action(start, ApplyPowerAction(4.1))
+    for tick in range(1, 1500):
+        at = start + timedelta(seconds=tick * 0.71)
+        frequent.get_observation(at, 300)
+        frequent.power_segments(start, at, at)
+    end = ts(start, 1200)
+    assert sparse.power_segments(start, end, end) == frequent.power_segments(start, end, end)
+    assert sparse.get_observation(end, 1200) == frequent.get_observation(end, 1200)
+    assert frequent.get_observation(end, 1200).net_energy_kwh_window == pytest.approx(1 / 0.93)
+
+
+@pytest.mark.parametrize("invalid", [float("inf"), float("-inf"), float("nan"), True])
+def test_invalid_requests_do_not_advance_the_simulation(invalid: float) -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(), start)
+    sim.apply_action(start, ApplyPowerAction(2.0))
+    with pytest.raises(ValueError):
+        sim.apply_action(ts(start, 300), ApplyPowerAction(invalid))
+    with pytest.raises(ValueError):
+        sim.reset_soc(ts(start, 300), ResetSocAction(invalid))
+    with pytest.raises(InvalidWindowError):
+        sim.get_observation(ts(start, 300), 0)
+    assert sim.get_observation(ts(start, 60), 60).instantaneous_power_kw == 2.0
+
+
+def test_clock_regression_cannot_rewrite_power_or_reset_history() -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    sim = BatterySimulator(make_config(), start)
+    sim.apply_action(start, ApplyPowerAction(3.0))
+    sim.get_observation(ts(start, 600), 600)
+    with pytest.raises(ValueError):
+        sim.apply_action(start, ApplyPowerAction(-3.0))
+    with pytest.raises(ValueError):
+        sim.reset_soc(start, ResetSocAction(10.0))
+    with pytest.raises(ValueError):
+        sim.get_observation(start, 600)
+    with pytest.raises(ValueError):
+        sim.power_segments(start, ts(start, 300), ts(start, 300))
+    assert sim.get_observation(ts(start, 1200), 1200).net_energy_kwh_window == pytest.approx(1.0)

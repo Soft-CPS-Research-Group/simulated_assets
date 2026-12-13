@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from math import isclose
+from math import isclose, isfinite
+from operator import attrgetter
 
 from simulated_assets.config import BatteryConfig
 from simulated_assets.domain import (
@@ -34,27 +37,30 @@ class BatterySimulator(AssetSimulator):
         self._energy_min_kwh = self._config.capacity_kwh * self._config.soc_min_pct / 100.0
         self._energy_max_kwh = self._config.capacity_kwh * self._config.soc_max_pct / 100.0
 
-        self._stored_energy_kwh = (
-            self._config.capacity_kwh * self._config.initial_soc_pct / 100.0
-        )
+        self._stored_energy_kwh = self._config.capacity_kwh * self._config.initial_soc_pct / 100.0
         self._soc_pct = self._config.initial_soc_pct
 
-        self._current_setpoint_kw = 0.0
+        self._setpoint_started_at = self._started_at
+        self._setpoint_energy_kwh = self._stored_energy_kwh
         self._current_applied_power_kw = 0.0
         self._history: list[PowerSegment] = []
 
     def apply_action(self, now: datetime, action: ApplyPowerAction) -> ActionResult:
         now = self._ensure_aware(now)
+        requested_power = action.power_kw
+        if isinstance(requested_power, bool) or not isfinite(requested_power):
+            raise ValueError("power_kw must be a finite number")
         self._advance_to(now)
 
-        requested_power = action.power_kw
         reasons: list[str] = []
 
         setpoint_power = self._sanitize_requested_power(requested_power, reasons)
         applied_power = self._clamp_by_soc_boundaries(setpoint_power, reasons)
 
-        self._current_setpoint_kw = setpoint_power
-        self._current_applied_power_kw = applied_power
+        if applied_power != self._current_applied_power_kw:
+            self._setpoint_started_at = now
+            self._setpoint_energy_kwh = self._stored_energy_kwh
+            self._current_applied_power_kw = applied_power
 
         was_saturated = (not isclose(requested_power, applied_power, abs_tol=EPSILON)) or bool(
             reasons
@@ -76,13 +82,13 @@ class BatterySimulator(AssetSimulator):
         window_seconds: int | None,
     ) -> ObservationResult:
         now = self._ensure_aware(now)
+        resolved_window = self._resolve_window_seconds(window_seconds)
         self._advance_to(now)
 
-        resolved_window = self._resolve_window_seconds(window_seconds)
-        charged_kwh, discharged_kwh = self._window_energies(now, resolved_window)
-
-        uptime_seconds = max(0, int((now - self._started_at).total_seconds()))
+        # The legacy API reports the effective window in complete seconds.
+        uptime_seconds = int((now - self._started_at).total_seconds())
         effective_window = min(resolved_window, uptime_seconds)
+        charged_kwh, discharged_kwh = self._window_energies(now, effective_window)
 
         return ObservationResult(
             instantaneous_power_kw=self._current_applied_power_kw,
@@ -99,21 +105,22 @@ class BatterySimulator(AssetSimulator):
 
     def reset_soc(self, now: datetime, action: ResetSocAction) -> ResetResult:
         now = self._ensure_aware(now)
-        self._advance_to(now)
-
         requested_soc_pct = action.soc_pct
-        if requested_soc_pct < self._config.soc_min_pct or requested_soc_pct > self._config.soc_max_pct:
+        if isinstance(requested_soc_pct, bool) or not isfinite(requested_soc_pct):
+            raise ValueError("soc_pct must be a finite number")
+        if not self._config.soc_min_pct <= requested_soc_pct <= self._config.soc_max_pct:
             raise InvalidSocError(
                 requested_soc_pct,
                 self._config.soc_min_pct,
                 self._config.soc_max_pct,
             )
 
+        self._advance_to(now)
         self._stored_energy_kwh = self._config.capacity_kwh * requested_soc_pct / 100.0
-        self._stored_energy_kwh = min(max(self._stored_energy_kwh, self._energy_min_kwh), self._energy_max_kwh)
-        self._update_soc_from_energy()
+        self._soc_pct = requested_soc_pct
 
-        self._current_setpoint_kw = 0.0
+        self._setpoint_started_at = now
+        self._setpoint_energy_kwh = self._stored_energy_kwh
         self._current_applied_power_kw = 0.0
         self._history.clear()
         self._started_at = now
@@ -127,10 +134,32 @@ class BatterySimulator(AssetSimulator):
             timestamp=now,
         )
 
+    def power_segments(self, start: datetime, end: datetime, now: datetime) -> list[PowerSegment]:
+        """Get independent copies of nonzero AC power segments clipped to [start, end).
+
+        An empty list means the battery was idle. Reject incomplete history so that a
+        grid meter never silently substitutes zero for unknown battery power.
+        """
+        start = self._ensure_aware(start)
+        end = self._ensure_aware(end)
+        now = self._ensure_aware(now)
+        if not start < end <= now:
+            raise ValueError("Expected start < end <= now")
+        if (
+            start < self._started_at
+            or (now - start).total_seconds() > self._config.max_observation_window_seconds
+        ):
+            raise ValueError("Battery history unavailable for the requested interval")
+        self._advance_to(now)
+        return list(self._overlaps(start, end))
+
     def _resolve_window_seconds(self, window_seconds: int | None) -> int:
         if window_seconds is None:
             return self._config.default_observation_window_seconds
-        if window_seconds < 1 or window_seconds > self._config.max_observation_window_seconds:
+        if (
+            type(window_seconds) is not int
+            or not 1 <= window_seconds <= self._config.max_observation_window_seconds
+        ):
             raise InvalidWindowError(window_seconds, self._config.max_observation_window_seconds)
         return window_seconds
 
@@ -168,136 +197,88 @@ class BatterySimulator(AssetSimulator):
         return power_kw
 
     def _advance_to(self, now: datetime) -> None:
-        now = self._ensure_aware(now)
-
-        if now <= self._last_update_ts:
+        if now < self._last_update_ts:
+            raise ValueError("Battery time cannot move backwards")
+        if now == self._last_update_ts:
             return
 
-        interval_start = self._last_update_ts
-        interval_end = now
-        applied_power = self._current_applied_power_kw
-
-        if isclose(applied_power, 0.0, abs_tol=EPSILON):
-            self._last_update_ts = now
-            self._prune_history(now)
-            return
-
-        interval_seconds = (interval_end - interval_start).total_seconds()
-
-        if applied_power > 0:
-            available_headroom = self._energy_max_kwh - self._stored_energy_kwh
-            if available_headroom <= EPSILON:
-                self._current_applied_power_kw = 0.0
-                self._last_update_ts = now
-                self._prune_history(now)
-                return
-
-            charge_rate_kwh_per_hour = applied_power * self._config.efficiency
-            time_to_limit_seconds = available_headroom / charge_rate_kwh_per_hour * 3600.0
-
-            if time_to_limit_seconds >= interval_seconds - EPSILON:
-                self._apply_segment(interval_start, interval_end, applied_power)
+        power_kw = self._current_applied_power_kw
+        if power_kw:
+            # Anchor integration at the last change of power. Repeated reads must
+            # never change the cutoff timestamp, SoC, or cumulative energy.
+            if power_kw > 0:
+                stored_rate_kw = power_kw * self._config.efficiency
+                limit = self._energy_max_kwh
             else:
-                limit_ts = interval_start + timedelta(seconds=max(0.0, time_to_limit_seconds))
-                self._apply_segment(interval_start, limit_ts, applied_power)
-                self._stored_energy_kwh = self._energy_max_kwh
-                self._update_soc_from_energy()
+                stored_rate_kw = power_kw / self._config.efficiency
+                limit = self._energy_min_kwh
+            energy = self._setpoint_energy_kwh
+            elapsed = now - self._setpoint_started_at
+            seconds_to_limit = (limit - energy) / stored_rate_kw * 3600.0
+            # Round the cutoff once to datetime resolution before comparing.
+            # Tiny powers can put the limit beyond timedelta's range.
+            duration = timedelta(seconds=min(seconds_to_limit, timedelta.max.days * 86400))
+            if duration <= elapsed:
+                end = self._setpoint_started_at + duration
+                self._stored_energy_kwh = limit
+                self._soc_pct = (
+                    self._config.soc_max_pct if power_kw > 0 else self._config.soc_min_pct
+                )
                 self._current_applied_power_kw = 0.0
-
-        else:
-            available_energy = self._stored_energy_kwh - self._energy_min_kwh
-            if available_energy <= EPSILON:
-                self._current_applied_power_kw = 0.0
-                self._last_update_ts = now
-                self._prune_history(now)
-                return
-
-            discharge_rate_kwh_per_hour = (-applied_power) / self._config.efficiency
-            time_to_limit_seconds = available_energy / discharge_rate_kwh_per_hour * 3600.0
-
-            if time_to_limit_seconds >= interval_seconds - EPSILON:
-                self._apply_segment(interval_start, interval_end, applied_power)
             else:
-                limit_ts = interval_start + timedelta(seconds=max(0.0, time_to_limit_seconds))
-                self._apply_segment(interval_start, limit_ts, applied_power)
-                self._stored_energy_kwh = self._energy_min_kwh
-                self._update_soc_from_energy()
-                self._current_applied_power_kw = 0.0
+                end = now
+                self._stored_energy_kwh = energy + stored_rate_kw * (
+                    elapsed.total_seconds() / 3600.0
+                )
+                self._soc_pct = self._stored_energy_kwh / self._config.capacity_kwh * 100.0
+            self._record_segment(self._last_update_ts, end, power_kw)
 
         self._last_update_ts = now
         self._prune_history(now)
 
-    def _apply_segment(self, start: datetime, end: datetime, power_kw: float) -> None:
-        seconds = (end - start).total_seconds()
-        if seconds <= EPSILON:
-            return
-
-        hours = seconds / 3600.0
-
-        if power_kw >= 0:
-            delta_stored_kwh = power_kw * self._config.efficiency * hours
-        else:
-            delta_stored_kwh = power_kw / self._config.efficiency * hours
-
-        self._stored_energy_kwh += delta_stored_kwh
-        self._stored_energy_kwh = min(max(self._stored_energy_kwh, self._energy_min_kwh), self._energy_max_kwh)
-        self._update_soc_from_energy()
-        self._record_segment(start, end, power_kw)
+    def _overlaps(self, start: datetime, end: datetime) -> Iterator[PowerSegment]:
+        first = bisect_right(self._history, start, key=attrgetter("end"))
+        for index in range(first, len(self._history)):
+            segment = self._history[index]
+            if segment.start >= end:
+                break
+            yield PowerSegment(max(start, segment.start), min(end, segment.end), segment.power_kw)
 
     def _window_energies(self, now: datetime, window_seconds: int) -> tuple[float, float]:
-        window_start = now - timedelta(seconds=window_seconds)
         charged_kwh = 0.0
         discharged_kwh = 0.0
-
-        for segment in self._history:
-            overlap_start = max(segment.start, window_start)
-            overlap_end = min(segment.end, now)
-            overlap_seconds = (overlap_end - overlap_start).total_seconds()
-            if overlap_seconds <= EPSILON:
-                continue
-
-            overlap_hours = overlap_seconds / 3600.0
-            if segment.power_kw > 0:
-                charged_kwh += segment.power_kw * overlap_hours
-            elif segment.power_kw < 0:
-                discharged_kwh += (-segment.power_kw) * overlap_hours
-
+        for segment in self._overlaps(now - timedelta(seconds=window_seconds), now):
+            energy = segment.power_kw * (segment.end - segment.start).total_seconds() / 3600.0
+            if energy > 0:
+                charged_kwh += energy
+            else:
+                discharged_kwh -= energy
         return charged_kwh, discharged_kwh
 
     def _record_segment(self, start: datetime, end: datetime, power_kw: float) -> None:
-        if isclose(power_kw, 0.0, abs_tol=EPSILON):
+        if start >= end:
             return
-
-        if self._history and isclose(self._history[-1].power_kw, power_kw, abs_tol=EPSILON):
-            last = self._history[-1]
-            if abs((start - last.end).total_seconds()) <= EPSILON:
-                last.end = end
-                return
-
-        self._history.append(PowerSegment(start=start, end=end, power_kw=power_kw))
+        last = self._history[-1] if self._history else None
+        if last and last.power_kw == power_kw and last.end == start:
+            last.end = end
+        else:
+            self._history.append(PowerSegment(start=start, end=end, power_kw=power_kw))
 
     def _prune_history(self, now: datetime) -> None:
+        if (now - self._started_at).total_seconds() <= self._config.max_observation_window_seconds:
+            return
         cutoff = now - timedelta(seconds=self._config.max_observation_window_seconds)
-        pruned: list[PowerSegment] = []
-
-        for segment in self._history:
-            if segment.end <= cutoff:
-                continue
-            if segment.start < cutoff:
-                pruned.append(PowerSegment(start=cutoff, end=segment.end, power_kw=segment.power_kw))
-            else:
-                pruned.append(segment)
-
-        self._history = pruned
-
-    def _update_soc_from_energy(self) -> None:
-        self._soc_pct = (self._stored_energy_kwh / self._config.capacity_kwh) * 100.0
+        first = bisect_right(self._history, cutoff, key=attrgetter("end"))
+        if first:
+            del self._history[:first]
+        if self._history and self._history[0].start < cutoff:
+            self._history[0].start = cutoff
 
     @staticmethod
     def _mode_for_power(power_kw: float) -> str:
-        if power_kw > EPSILON:
+        if power_kw > 0:
             return "charging"
-        if power_kw < -EPSILON:
+        if power_kw < 0:
             return "discharging"
         return "idle"
 
@@ -308,6 +289,6 @@ class BatterySimulator(AssetSimulator):
 
     @staticmethod
     def _ensure_aware(value: datetime) -> datetime:
-        if value.tzinfo is None:
+        if value.utcoffset() is None:
             raise ValueError("Datetime must be timezone-aware")
         return value.astimezone(timezone.utc)
