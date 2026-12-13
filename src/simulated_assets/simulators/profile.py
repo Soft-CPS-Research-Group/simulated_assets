@@ -1,5 +1,6 @@
 """Minute-average building demand, excluding EVs, generation and storage."""
 
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from math import fsum
@@ -33,6 +34,20 @@ class LoadProfile:
         end = curve[(local.hour + 1) % 24]
         return start + (end - start) * minute / 60
 
+    def base_target_kwh(self, year: int, month: int) -> float:
+        budget = self.config.gross_budget
+        if budget is None:
+            return self.config.monthly_base_kwh
+        days = monthrange(year, month)[1]
+        closed = sum(
+            is_closed(datetime(year, month, day, tzinfo=LISBON)) for day in range(1, days + 1)
+        )
+        return (
+            budget.monthly_kwh
+            - (days - closed) * budget.workday_ev_kwh
+            - closed * budget.closed_ev_kwh
+        )
+
     def _peak_kw(self, year: int, month: int) -> float:
         key = (year, month)
         if key not in self._peaks:
@@ -47,7 +62,7 @@ class LoadProfile:
             )
             if len(self._peaks) >= 24:
                 self._peaks.clear()
-            self._peaks[key] = self.config.monthly_base_kwh / weight_hours
+            self._peaks[key] = self.base_target_kwh(year, month) / weight_hours
         return self._peaks[key]
 
     def minute_kw(self, start: datetime) -> float:

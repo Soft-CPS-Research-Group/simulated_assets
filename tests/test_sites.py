@@ -231,3 +231,36 @@ def test_holiday_weekend_ramp_and_timezone():
     summer = datetime(2026, 7, 6, 8, tzinfo=UTC)
     assert profile.minute_kw(summer) == profile.minute_kw(summer.astimezone(LISBON))
     assert profile.minute_kw(summer) > 2 * profile.minute_kw(summer - timedelta(hours=1))
+
+
+def test_gross_budget_counts_portuguese_holidays_and_keeps_real_charging():
+    assets, sites = load_config(CONFIG)
+    profile = sites[0].profile.model_dump(exclude_none=True)
+    del profile["monthly_base_kwh"]
+    profile["gross_budget"] = {"monthly_kwh": 13000, "workday_ev_kwh": 200, "closed_ev_kwh": 5}
+    site = SiteConfig(site_id="example", connector_count=1, profile=profile)
+    model = LoadProfile(site.profile)
+    # 8 weekend days and 3 weekday holidays (1, 8 and 25 December).
+    assert model.base_target_kwh(2026, 12) == 13000 - 20 * 200 - 11 * 5
+    start = datetime(2026, 12, 8, 12, tzinfo=UTC)
+    registry = AssetRegistry.from_configs(assets, start, [site])
+    with TestClient(create_app(registry, clock=lambda: T0)) as client:
+        for kw in [0, 7]:
+            row = minute(end=(start + timedelta(minutes=1)).isoformat(), chargers_kw=[kw])
+            result = calculate(client, row, uri="/sites/example/balance")
+            assert result["profile_basis"] == "gross_before_solar"
+            assert result["power_in_total"] == pytest.approx(model.minute_kw(start) + kw)
+        supplied = calculate(client, row | {"base_load_kw": 2}, uri="/sites/example/balance")
+        assert supplied["profile_basis"] is None
+        assert supplied["power_in_total"] == pytest.approx(9)
+
+
+def test_refuse_ambiguous_or_exhausted_budget():
+    profile = load_config(CONFIG)[1][0].profile.model_dump(exclude_none=True)
+    profile["gross_budget"] = {"monthly_kwh": 13000, "workday_ev_kwh": 200, "closed_ev_kwh": 5}
+    with pytest.raises(ValueError, match="exactly one"):
+        SiteConfig(site_id="x", connector_count=1, profile=profile)
+    del profile["monthly_base_kwh"]
+    profile["gross_budget"]["monthly_kwh"] = 4000
+    with pytest.raises(ValueError, match="exhaust"):
+        SiteConfig(site_id="x", connector_count=1, profile=profile)

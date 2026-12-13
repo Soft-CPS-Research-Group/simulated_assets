@@ -68,6 +68,7 @@ class Balance(BaseModel):
     site_id: str
     simulated: Literal[True] = True
     base_source: Literal["profile", "provided_load", "provided_grid", "unavailable"]
+    profile_basis: Literal["gross_before_solar", "building_only"] | None = None
     period_start: datetime
     period_end: datetime
     window_seconds: int
@@ -151,6 +152,11 @@ class SiteMeter:
         return Balance(
             site_id=self.config.site_id,
             base_source=source,
+            profile_basis=(
+                "gross_before_solar" if self.config.profile.gross_budget else "building_only"
+            )
+            if source == "profile"
+            else None,
             period_start=start,
             period_end=end,
             window_seconds=n * 60,

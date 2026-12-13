@@ -64,14 +64,33 @@ AssetConfig = BatteryConfig | GridMeterConfig
 Weight = Annotated[float, Field(ge=0, le=1, strict=True)]
 
 
+class GrossBudget(Config):
+    """Expected total before solar. Only the EV allowance is used to estimate other load."""
+
+    monthly_kwh: float = Field(gt=0, le=1e9, strict=True)
+    workday_ev_kwh: float = Field(ge=0, strict=True)
+    closed_ev_kwh: float = Field(ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def check_budget(self) -> GrossBudget:
+        # A local calendar month has at most 23 weekdays.
+        high = max(self.closed_ev_kwh, self.workday_ev_kwh)
+        if 23 * high + 8 * self.closed_ev_kwh >= self.monthly_kwh:
+            raise ValueError("Charger allowance could exhaust the monthly gross budget")
+        return self
+
+
 class LoadProfileConfig(Config):
     # Weights at the start of each Lisbon hour. The next midnight closes the curve.
     workday: list[Weight] = Field(min_length=24, max_length=24)
     closed: list[Weight] = Field(min_length=24, max_length=24)
-    monthly_base_kwh: float = Field(gt=0, le=1e9, strict=True)
+    monthly_base_kwh: float | None = Field(default=None, gt=0, le=1e9, strict=True)
+    gross_budget: GrossBudget | None = None
 
     @model_validator(mode="after")
     def check_curve(self) -> LoadProfileConfig:
+        if (self.monthly_base_kwh is None) == (self.gross_budget is None):
+            raise ValueError("Specify exactly one of monthly_base_kwh and gross_budget")
         if max(self.workday + self.closed) != 1 or self.workday[0] != self.closed[0]:
             raise ValueError("Profile peak must be 1 and midnight weights must match")
         return self

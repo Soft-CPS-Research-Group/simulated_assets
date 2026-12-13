@@ -64,7 +64,7 @@ def main() -> None:
         )
     except (ValueError, OverflowError):
         parser.error("Incomplete or invalid reference month. No profile emitted.")
-    print(profile.model_dump_json(indent=2))
+    print(profile.model_dump_json(indent=2, exclude_none=True))
 
 
 if __name__ == "__main__":

@@ -105,6 +105,15 @@ The initial hourly shapes are assumptions. Weekends and Portuguese public holida
 the closed curve. The profile interpolates hourly weights in Europe/Lisbon and normalizes
 the actual elapsed hours of each local month, including daylight saving changes.
 
+If the reference is gross consumption **including EVs before solar**, replace
+`monthly_base_kwh` with `gross_budget`. Its three fields are `monthly_kwh`,
+`workday_ev_kwh` and `closed_ev_kwh`. The latter two are expected charger energy
+per local calendar day. The simulator removes that monthly allowance from the target
+once, then adds measured charger power every minute, including on closed days.
+Actual gross consumption is free to depart from the estimate. The response exposes
+`profile_basis`. A net utility bill after PV requires independent generation and
+export data before it can serve as a gross reference.
+
 For either site, fit a replacement [profile](src/simulated_assets/calibrate.py) from a
 complete local calendar month of independent readings. Stream one minute object per
 line with the same fields as above, including the building or pre-battery grid reference.
