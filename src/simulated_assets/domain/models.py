@@ -8,6 +8,7 @@ from datetime import datetime
 @dataclass(frozen=True)
 class ApplyPowerAction:
     power_kw: float
+    valid_until: datetime | None = None
 
 
 @dataclass(frozen=True)

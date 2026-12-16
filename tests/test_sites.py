@@ -264,3 +264,28 @@ def test_refuse_ambiguous_or_exhausted_budget():
     profile["gross_budget"]["monthly_kwh"] = 4000
     with pytest.raises(ValueError, match="exhaust"):
         SiteConfig(site_id="x", connector_count=1, profile=profile)
+
+
+def test_expiring_battery_integrates_only_until_deadline_and_preserves_past_soc(service):
+    client, clock = service
+
+    def send(power, offset):
+        expiry = (clock[0] + timedelta(seconds=offset)).isoformat()
+        return client.post(BATTERY + "/actions", json={"power_kw": power, "valid_until": expiry})
+
+    assert send(25, 0).status_code == 400
+    assert send(25, 66).status_code == 400
+    assert send(25, 40).status_code == 200
+    clock[0] += timedelta(seconds=30)
+    assert send(25, 35).status_code == 200
+    clock[0] += timedelta(seconds=50)
+    assert send(-12, 20).status_code == 200
+    clock[0] += timedelta(seconds=40)
+    first, second = calculate(client, minute()), calculate(client, minute(2))
+    assert first["battery_charged_kwh"] == pytest.approx(25 / 60)
+    assert second["battery_charged_kwh"] == pytest.approx(25 * 5 / 3600)
+    assert second["battery_discharged_kwh"] == pytest.approx(12 * 20 / 3600)
+    assert first["battery_soc_pct"] == pytest.approx(50 + 25 / 60 * 0.96 * 100 / 125)
+    status = client.get(BATTERY + "/observations").json()
+    assert status["supports_expiry"] and status["instantaneous_power_kw"] == 0
+    assert second["battery_soc_pct"] == pytest.approx(status["soc_pct"])

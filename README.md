@@ -132,6 +132,13 @@ equipment cycles.
 
 ## Battery behavior
 
+Battery observations advertise `supports_expiry`. Include an optional timezone-aware
+`valid_until` in the power request to stop integration at an absolute deadline
+within 65 seconds. A new accepted request replaces the deadline, even when power
+is unchanged. Without this field, the legacy setpoint persists until replaced
+or saturated. Site balances include `battery_soc_pct` at the interval end for
+battery-backed sites, including when a later command has already arrived.
+
 Use `sao-mamede-battery` as the bundled asset ID.
 
 - `POST /assets/{asset_id}/actions` applies `power_kw`. Positive charges, negative

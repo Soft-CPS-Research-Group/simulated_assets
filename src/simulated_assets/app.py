@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from simulated_assets import __version__
 from simulated_assets.domain import ApplyPowerAction, GridMeterObservationResult, ResetSocAction
@@ -26,6 +26,7 @@ Clock = Callable[[], datetime]
 
 class ApplyActionRequest(BaseModel):
     power_kw: float = Field(strict=True, allow_inf_nan=False)
+    valid_until: AwareDatetime | None = None
 
 
 class ApplyActionResponse(BaseModel):
@@ -39,6 +40,7 @@ class ApplyActionResponse(BaseModel):
 
 
 class ObservationResponse(BaseModel):
+    supports_expiry: bool = True
     instantaneous_power_kw: float
     mode: str
     soc_pct: float
@@ -122,7 +124,7 @@ def create_app(
             result = registry.apply_action(
                 asset_id=asset_id,
                 now=clock_fn(),
-                action=ApplyPowerAction(power_kw=request.power_kw),
+                action=ApplyPowerAction(power_kw=request.power_kw, valid_until=request.valid_until),
             )
         except AssetNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

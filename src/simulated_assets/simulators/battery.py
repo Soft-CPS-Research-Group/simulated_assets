@@ -44,13 +44,20 @@ class BatterySimulator(AssetSimulator):
         self._setpoint_energy_kwh = self._stored_energy_kwh
         self._current_applied_power_kw = 0.0
         self._history: list[PowerSegment] = []
+        self._valid_until: datetime | None = None
 
     def apply_action(self, now: datetime, action: ApplyPowerAction) -> ActionResult:
         now = self._ensure_aware(now)
         requested_power = action.power_kw
         if isinstance(requested_power, bool) or not isfinite(requested_power):
             raise ValueError("power_kw must be a finite number")
+        expiry = action.valid_until
+        if expiry is not None:
+            if expiry.utcoffset() is None or not now < expiry <= now + timedelta(seconds=65):
+                raise ValueError("A timed request must expire in the next 65 seconds")
+            expiry = expiry.astimezone(timezone.utc)
         self._advance_to(now)
+        self._valid_until = expiry
 
         reasons: list[str] = []
 
@@ -123,6 +130,7 @@ class BatterySimulator(AssetSimulator):
         self._setpoint_energy_kwh = self._stored_energy_kwh
         self._current_applied_power_kw = 0.0
         self._history.clear()
+        self._valid_until = None
         self._started_at = now
         self._last_update_ts = now
 
@@ -152,6 +160,18 @@ class BatterySimulator(AssetSimulator):
             raise ValueError("Battery history unavailable for the requested interval")
         self._advance_to(now)
         return list(self._overlaps(start, end))
+
+    def soc_at(self, end: datetime, now: datetime) -> float:
+        """Recover SoC at the end of an available meter interval, even on a late read."""
+        self._advance_to(now)
+        if end == now:
+            return self._soc_pct
+        later = self.power_segments(end, now, now)
+        energy = self._stored_energy_kwh
+        for segment in later:
+            kwh = segment.power_kw * (segment.end - segment.start).total_seconds() / 3600
+            energy -= kwh * self._config.efficiency if kwh > 0 else kwh / self._config.efficiency
+        return 100 * energy / self._config.capacity_kwh
 
     def _resolve_window_seconds(self, window_seconds: int | None) -> int:
         if window_seconds is None:
@@ -199,6 +219,10 @@ class BatterySimulator(AssetSimulator):
     def _advance_to(self, now: datetime) -> None:
         if now < self._last_update_ts:
             raise ValueError("Battery time cannot move backwards")
+        if self._valid_until is not None and now >= self._valid_until:
+            cutoff, self._valid_until = self._valid_until, None
+            self._advance_to(cutoff)
+            self._current_applied_power_kw = 0.0
         if now == self._last_update_ts:
             return
 
