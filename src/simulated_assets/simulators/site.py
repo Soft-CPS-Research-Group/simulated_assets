@@ -77,6 +77,7 @@ class Balance(BaseModel):
     solar_kw: float
     battery_charged_kwh: float
     battery_discharged_kwh: float
+    battery_soc_pct: float | None = None
     # EV + battery - PV. Incomplete when the building load is unknown.
     flexible_net_kw: float
     power_in_total: float | None
@@ -165,6 +166,7 @@ class SiteMeter:
             solar_kw=solar_kw,
             battery_charged_kwh=charged,
             battery_discharged_kwh=discharged,
+            battery_soc_pct=self.battery.soc_at(end, now) if self.battery else None,
             flexible_net_kw=ev_kw - solar_kw + (charged - discharged) * 60 / n,
             power_in_total=imported * 60 / n if base else None,
             power_out_total=exported * 60 / n if base else None,
